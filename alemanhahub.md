@@ -24,9 +24,9 @@ local Settings = {
     CounterTrigger = "M1", -- Opponent attack that triggers our M2.
     CounterDelay = 2.0, -- Allow the incoming parry to resolve before requesting our M2.
     CounterAttemptGap = 0.40,
-    Cooldown = 0.18,
+    Cooldown = 0.10, -- Short local guard; the game's BlockCooldown remains authoritative.
     PerfectBlockWindow = 0.125,
-    ParryLead = 0.0625, -- Center the 125 ms perfect-block window around impact.
+    ParryLead = 0.0625, -- Start the block near the center of the 125 ms perfect-block window.
     BlockHold = 0.13,
     Debug = true,
 }
@@ -34,7 +34,6 @@ local Settings = {
 local Connections = {}
 local CharacterConnections = {}
 local LastParry = 0
-local LastParryByAttacker = setmetatable({}, { __mode = "k" })
 local LastCounterAttempt = 0
 local CounterQueueSerial = 0
 local CounterSessionToken = 0
@@ -443,26 +442,6 @@ local function queueAutoCounter(attacker, incomingType, remainingSeconds, comboS
     end)
 end
 
-local function getOneWayPing()
-    local ok, ping = pcall(function()
-        return LocalPlayer:GetNetworkPing()
-    end)
-
-    if ok and type(ping) == "number" then
-        local maximumOneWay = 0.35
-        if CombatConfig and type(CombatConfig.Shared) == "table"
-            and type(CombatConfig.Shared.NetworkAnimPingCompensation) == "table" then
-            local configured = CombatConfig.Shared.NetworkAnimPingCompensation.MaxEstimatedOneWaySeconds
-            if type(configured) == "number" and configured > 0 then
-                maximumOneWay = configured
-            end
-        end
-        return math.clamp(ping, 0, maximumOneWay)
-    end
-
-    return 0
-end
-
 local function canStartParry()
     if not (Settings.Enabled or Settings.CounterEnabled) or type(Block) ~= "table" then
         return false
@@ -510,22 +489,26 @@ local function canStartParry()
     return true
 end
 
-local function performParry(attacker, attackType, comboStep, replicatedHitbox)
+local function performParry(attacker, attackType, comboStep, replicatedHitbox, remainingSeconds)
     local incomingType = string.find(tostring(attackType), "M2", 1, true) and "M2" or "M1"
+    -- Re-check at the predicted impact time, not at time zero. Scheduled parries
+    -- are deliberately sent slightly before impact, so a zero-time overlap test
+    -- can incorrectly discard a hitbox that is still approaching the character.
+    local forecast = math.clamp(type(remainingSeconds) == "number" and remainingSeconds or 0, 0, 0.5)
     if not canStartParry()
         or type(isAttackThreatening) ~= "function"
-        or not isAttackThreatening(attacker, incomingType, 0, comboStep, replicatedHitbox) then
-        return
+        or not isAttackThreatening(attacker, incomingType, forecast, comboStep, replicatedHitbox) then
+        return false
     end
 
     local now = os.clock()
     if now - LastParry < Settings.Cooldown then
-        return
+        return false
     end
 
     local character = getCharacter()
     if not character then
-        return
+        return false
     end
 
     if AutoBlockOwned then
@@ -540,16 +523,15 @@ local function performParry(attacker, attackType, comboStep, replicatedHitbox)
 
     if not ok then
         warn("[ALEMANHA HUB] Block.Block failed: " .. tostring(err))
-        return
+        return false
     end
 
     if character:GetAttribute("Blocking") ~= true then
         log("Parry request rejected by the native Block controller:", attackType)
-        return
+        return false
     end
 
     LastParry = now
-    LastParryByAttacker[attacker] = now
     log("Parry input accepted by native Block controller:", attackType, "from", attacker.Name)
 
     AutoBlockOwned = true
@@ -608,6 +590,8 @@ local function performParry(attacker, attackType, comboStep, replicatedHitbox)
             pcall(Block.Unblock)
         end
     end)
+
+    return true
 end
 
 local function queueParryAfter(attacker, remainingSeconds, attackType, primary, comboStep)
@@ -625,16 +609,34 @@ local function queueParryAfter(attacker, remainingSeconds, attackType, primary, 
         LastPrimarySignal[attacker] = os.clock()
     end
 
-    local delay = remainingSeconds - getOneWayPing() - Settings.ParryLead
-    delay = math.clamp(delay, 0, 1.25)
+    -- remainingSeconds is already measured against the synchronized server clock
+    -- (M1Windup) or the live animation clock (track fallback). Subtracting
+    -- GetNetworkPing here double-compensates network travel and makes the parry early.
+    local delay = math.clamp(remainingSeconds - Settings.ParryLead, 0, 1.25)
+    local queuedAt = os.clock()
     local scheduledEnableToken = EnableToken
+    local retryUntil = queuedAt + math.min(math.max(delay, remainingSeconds), 1.35)
+        + Settings.PerfectBlockWindow
 
-    task.delay(delay, function()
+    local function attemptParry()
         if not (Settings.Enabled or Settings.CounterEnabled) or scheduledEnableToken ~= EnableToken then
             return
         end
-        performParry(attacker, attackType, comboStep)
-    end)
+
+        local elapsed = os.clock() - queuedAt
+        local remainingAtAttempt = math.max(0, remainingSeconds - elapsed)
+        if performParry(attacker, attackType, comboStep, nil, remainingAtAttempt) then
+            return
+        end
+
+        -- A short retry window covers frame jitter and a just-expired local guard
+        -- cooldown. Native game state (BlockCooldown/stun/etc.) is still respected.
+        if os.clock() < retryUntil then
+            task.delay(0.02, attemptParry)
+        end
+    end
+
+    task.delay(delay, attemptParry)
 end
 
 local function normalizedAnimationId(animationId)
@@ -1219,7 +1221,7 @@ local function isReplicatedHitboxThreatening(attacker, hitboxPart)
         local localVelocity = localRoot.AssemblyLinearVelocity
         local relativeVelocity = hitboxVelocity - localVelocity
         local projectedCFrame = hitboxPart.CFrame + relativeVelocity * horizon
-        local projectedSize = hitboxPart.Size + Vector3.new(0.18, 0.18, 0.18)
+        local projectedSize = hitboxPart.Size + Vector3.new(0.30, 0.30, 0.30)
         return Workspace:GetPartBoundsInBox(projectedCFrame, projectedSize, overlap)
     end)
 
@@ -1289,7 +1291,10 @@ isAttackThreatening = function(attacker, attackKind, remainingSeconds, comboStep
         overlap.FilterType = Enum.RaycastFilterType.Exclude
         overlap.FilterDescendantsInstances = { attacker }
         overlap.MaxParts = 100
-        return Workspace:GetPartBoundsInBox(boxCFrame, hitboxSize, overlap)
+        -- Small collision tolerance compensates for replication/physics sampling
+        -- without turning the prediction into a proximity-only check.
+        local querySize = hitboxSize + Vector3.new(0.30, 0.30, 0.30)
+        return Workspace:GetPartBoundsInBox(boxCFrame, querySize, overlap)
     end)
 
     if queryOK and type(touchingParts) == "table" then
@@ -1611,7 +1616,7 @@ local function connectReplicatedHitboxScanner()
         end
 
         accumulator = accumulator + deltaTime
-        if accumulator < 0.02 then
+        if accumulator < 0.016 then -- Scan roughly once per rendered physics frame.
             return
         end
         accumulator = 0
@@ -1638,19 +1643,17 @@ local function connectReplicatedHitboxScanner()
                         local attacker = findAttackerByCharacterName(ownerName)
                         if attacker and isValidTarget(attacker)
                             and isReplicatedHitboxThreatening(attacker, hitboxPart) then
-                            local lastParryForAttacker = LastParryByAttacker[attacker] or -math.huge
-                            if now - lastParryForAttacker < 0.30 then
-                                SeenReplicatedHitboxSwings[swingKey] = now
-                            else
-                                if Settings.CounterEnabled then
-                                    queueAutoCounter(attacker, attackName, 0.06, nil, hitboxPart)
-                                end
+                            if Settings.CounterEnabled then
+                                queueAutoCounter(attacker, attackName, 0.06, nil, hitboxPart)
+                            end
 
-                                local previousParry = LastParry
-                                performParry(attacker, attackName .. " replicated hitbox", nil, hitboxPart)
-                                if LastParry ~= previousParry then
-                                    SeenReplicatedHitboxSwings[swingKey] = now
-                                end
+                            -- Each replicated swing already has its own VictimSwingId.
+                            -- Do not suppress a new swing for 300 ms just because the
+                            -- same opponent attacked recently; that dropped fast combos.
+                            local previousParry = LastParry
+                            performParry(attacker, attackName .. " replicated hitbox", nil, hitboxPart)
+                            if LastParry ~= previousParry then
+                                SeenReplicatedHitboxSwings[swingKey] = now
                             end
                         end
                     end
@@ -1890,8 +1893,10 @@ MainScale.Parent = Main
 
 local function updateResponsiveScale()
     local viewport = getViewport()
-    local scale = math.min(1, (viewport.X - 20) / 900, (viewport.Y - 20) / 635)
-    MainScale.Scale = math.clamp(scale, 0.30, 1)
+    -- Keep every control/layout dimension intact, but scale the whole panel
+    -- down by 10% on normal displays. Smaller viewports still get responsive fit.
+    local scale = math.min(0.90, (viewport.X - 20) / 900, (viewport.Y - 20) / 635)
+    MainScale.Scale = math.clamp(scale, 0.30, 0.90)
 end
 updateResponsiveScale()
 

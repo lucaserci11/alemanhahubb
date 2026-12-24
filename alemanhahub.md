@@ -18,7 +18,7 @@ end
 
 local Settings = {
     Enabled = false,
-    ParryDistance = 15,
+    ParryDistance = 18, -- Increased detection reach; adjustable up to 20 studs in the UI.
     ParryRotation = 180,
     CounterEnabled = false,
     CounterTrigger = "M1", -- Opponent attack that triggers our M2.
@@ -1221,7 +1221,7 @@ local function isReplicatedHitboxThreatening(attacker, hitboxPart)
         local localVelocity = localRoot.AssemblyLinearVelocity
         local relativeVelocity = hitboxVelocity - localVelocity
         local projectedCFrame = hitboxPart.CFrame + relativeVelocity * horizon
-        local projectedSize = hitboxPart.Size + Vector3.new(0.30, 0.30, 0.30)
+        local projectedSize = hitboxPart.Size + Vector3.new(0.60, 0.60, 1.00)
         return Workspace:GetPartBoundsInBox(projectedCFrame, projectedSize, overlap)
     end)
 
@@ -1238,7 +1238,7 @@ local function isReplicatedHitboxThreatening(attacker, hitboxPart)
     local relative = hitboxPart.CFrame:PointToObjectSpace(
         localRoot.Position + (localRoot.AssemblyLinearVelocity - hitboxPart.AssemblyLinearVelocity) * 0.06
     )
-    local half = hitboxPart.Size * 0.5 + localRoot.Size * 0.5 + Vector3.new(0.35, 1.35, 0.35)
+    local half = hitboxPart.Size * 0.5 + localRoot.Size * 0.5 + Vector3.new(0.60, 1.55, 0.60)
     return math.abs(relative.X) <= half.X
         and math.abs(relative.Y) <= half.Y
         and math.abs(relative.Z) <= half.Z
@@ -1282,7 +1282,7 @@ isAttackThreatening = function(attacker, attackKind, remainingSeconds, comboStep
     -- the overlap query tests where our body will be when the hitbox arrives.
     local boxCFrame = CFrame.new(attackerPosition - localVelocity * horizon)
         * attackerRoot.CFrame.Rotation
-        * CFrame.new(0, 0, -forwardOffset)
+        * CFrame.new(0, 0, -(forwardOffset + 0.35))
 
     -- Use the same oriented-box query as Gakuran's M1 sweep rather than relying
     -- only on HumanoidRootPart distance. This catches body-part overlap correctly.
@@ -1293,7 +1293,7 @@ isAttackThreatening = function(attacker, attackKind, remainingSeconds, comboStep
         overlap.MaxParts = 100
         -- Small collision tolerance compensates for replication/physics sampling
         -- without turning the prediction into a proximity-only check.
-        local querySize = hitboxSize + Vector3.new(0.30, 0.30, 0.30)
+        local querySize = hitboxSize + Vector3.new(0.60, 0.60, 1.00)
         return Workspace:GetPartBoundsInBox(boxCFrame, querySize, overlap)
     end)
 
@@ -1309,7 +1309,7 @@ isAttackThreatening = function(attacker, attackKind, remainingSeconds, comboStep
     -- Fallback for executors that do not expose the overlap query correctly.
     local localPosition = localRoot.Position + localVelocity * horizon
     local localInBox = boxCFrame:PointToObjectSpace(localPosition)
-    local bodyMargin = localRoot.Size * 0.5 + Vector3.new(0.35, 1.35, 0.35)
+    local bodyMargin = localRoot.Size * 0.5 + Vector3.new(0.60, 1.55, 0.60)
     local halfSize = hitboxSize * 0.5 + bodyMargin
     return math.abs(localInBox.X) <= halfSize.X
         and math.abs(localInBox.Y) <= halfSize.Y
@@ -2295,7 +2295,7 @@ local function changeRotation(step)
 end
 
 local function changeDistance(step)
-    Settings.ParryDistance = math.clamp(Settings.ParryDistance + step, 1, 15)
+    Settings.ParryDistance = math.clamp(Settings.ParryDistance + step, 1, 20)
     distanceValue.Text = tostring(Settings.ParryDistance) .. " studs"
     updateFooter()
     log("Parry Distance:", Settings.ParryDistance)

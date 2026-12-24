@@ -169,12 +169,20 @@ local function getDistance(attacker)
     return (attackerRoot.Position - localRoot.Position).Magnitude
 end
 
--- Rotation is checked against the attacker's current position relative to our facing.
--- 90 = front cone, 180 = front half, 360 = all directions.
+-- ParryRotation is the TOTAL horizontal aperture in front of the local character:
+-- 90°  = a 90° frontal cone (±45° from LookVector).
+-- 180° = the full front half-plane (±90° from LookVector).
+-- 360° = unrestricted direction, including attacks from behind.
+-- This same gate is used by animation forecasts and replicated hitbox detection.
 local function isInsideParryRotation(attacker)
-    local rotation = Settings.ParryRotation
+    local rotation = tonumber(Settings.ParryRotation) or 180
+    rotation = math.clamp(rotation, 0, 360)
+
     if rotation >= 360 then
         return true
+    end
+    if rotation <= 0 then
+        return false
     end
 
     local localRoot = getRoot(getCharacter())
@@ -192,12 +200,14 @@ local function isInsideParryRotation(attacker)
     local look = localRoot.CFrame.LookVector
     local horizontalLook = Vector3.new(look.X, 0, look.Z)
     if horizontalLook.Magnitude < 0.001 then
-        return true
+        return false
     end
 
-    local dot = math.clamp(horizontalLook.Unit:Dot(horizontalOffset.Unit), -1, 1)
-    local angle = math.deg(math.acos(dot))
-    return angle <= (rotation * 0.5)
+    -- Compare dot products instead of acos: this is equivalent to
+    -- angle <= aperture/2, while avoiding unnecessary inverse-trig work.
+    local directionDot = math.clamp(horizontalLook.Unit:Dot(horizontalOffset.Unit), -1, 1)
+    local minimumDot = math.cos(math.rad(rotation * 0.5))
+    return directionDot + 1e-6 >= minimumDot
 end
 
 local function isValidCombatant(attacker, maxDistance)
